@@ -1,0 +1,117 @@
+plugins {
+    id 'java'
+    id 'org.springframework.boot' version '4.0.2'
+    id 'io.spring.dependency-management' version '1.1.7'
+}
+
+group = 'com.campus'
+version = '0.0.1-SNAPSHOT'
+description = 'Campus ReMarket MyBatis XML'
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(25)
+    }
+}
+
+configurations {
+    mockitoAgent
+    compileOnly {
+        extendsFrom annotationProcessor
+    }
+}
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    mockitoAgent('org.mockito:mockito-core') { transitive = false }
+    implementation 'org.springframework.boot:spring-boot-starter-mail'
+    implementation 'org.springframework.boot:spring-boot-starter-security'
+    implementation 'org.springframework.boot:spring-boot-starter-thymeleaf'
+    implementation 'org.springframework.boot:spring-boot-starter-webmvc'
+    implementation 'org.mybatis.spring.boot:mybatis-spring-boot-starter:4.0.1'
+    compileOnly 'org.projectlombok:lombok'
+    developmentOnly 'org.springframework.boot:spring-boot-devtools'
+    runtimeOnly 'com.mysql:mysql-connector-j'
+    testRuntimeOnly 'com.h2database:h2'
+    annotationProcessor 'org.projectlombok:lombok'
+    testImplementation 'org.springframework.boot:spring-boot-starter-thymeleaf-test'
+    testImplementation 'org.springframework.boot:spring-boot-starter-webmvc-test'
+    testImplementation 'org.mybatis.spring.boot:mybatis-spring-boot-starter-test:4.0.1'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+springBoot { mainClass = 'com.campus.remarket.CampusApplication' }
+
+// React를 빌드해서 Spring Boot와 같은 서버의 /react/index.html에서 제공합니다.
+def frontendDirectory = layout.projectDirectory.dir('frontend')
+def isWindows = System.getProperty('os.name').toLowerCase().contains('windows')
+def npmExecutable = providers.gradleProperty('npmExecutable').orElse(isWindows ? 'npm.cmd' : 'npm')
+def frontendPrebuilt = providers.gradleProperty('frontendPrebuilt').map { it.toBoolean() }.getOrElse(false)
+def npmCommand = { List<String> arguments ->
+    (isWindows ? ['cmd', '/c', npmExecutable.get()] : [npmExecutable.get()]) + arguments
+}
+
+tasks.register('frontendInstall', Exec) {
+    group = 'build'
+    description = 'package-lock.json에 고정된 React 의존성을 설치합니다.'
+    workingDir frontendDirectory
+    commandLine npmCommand(['ci', '--no-audit', '--no-fund'])
+    inputs.files('frontend/package.json', 'frontend/package-lock.json')
+    outputs.file('frontend/node_modules/.package-lock.json')
+    onlyIf { !frontendPrebuilt }
+}
+
+tasks.register('frontendBuild', Exec) {
+    group = 'build'
+    description = 'React 소스를 배포용 HTML, JavaScript, CSS로 빌드합니다.'
+    dependsOn 'frontendInstall'
+    workingDir frontendDirectory
+    commandLine npmCommand(['run', 'build'])
+    inputs.dir('frontend/src')
+    inputs.files('frontend/index.html', 'frontend/vite.config.js', 'frontend/package.json', 'frontend/package-lock.json')
+    outputs.dir('frontend/dist')
+    onlyIf { !frontendPrebuilt }
+}
+
+tasks.register('frontendTest', Exec) {
+    group = 'verification'
+    description = 'React API 요청과 오류 처리 테스트를 실행합니다.'
+    dependsOn 'frontendInstall'
+    workingDir frontendDirectory
+    commandLine npmCommand(['test'])
+}
+
+tasks.named('check') { dependsOn 'frontendTest' }
+
+tasks.named('processResources') {
+    dependsOn 'frontendBuild'
+    from('frontend/dist') { into 'static/react' }
+    doFirst {
+        if (!file('frontend/dist/index.html').isFile()) {
+            throw new GradleException('React 빌드 결과가 없습니다. frontend에서 npm ci와 npm run build를 실행하세요.')
+        }
+    }
+}
+
+// 테스트 전용 계정/상품과 메일함으로 시연한다. 배포 JAR에는 이 데이터가 포함되지 않는다.
+tasks.register('demo', org.springframework.boot.gradle.tasks.run.BootRun) {
+    group = 'application'
+    description = '시연용 H2와 로컬 메일함으로 실행 (http://127.0.0.1:8091)'
+    dependsOn testClasses
+    mainClass = 'com.campus.remarket.CampusApplication'
+    classpath = sourceSets.test.runtimeClasspath
+    args '--spring.profiles.active=local-demo'
+}
+
+tasks.named('test') {
+    useJUnitPlatform()
+    jvmArgs "-javaagent:${configurations.mockitoAgent.singleFile}"
+    systemProperty 'campus.demo-campus.enabled', 'false'
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+}
