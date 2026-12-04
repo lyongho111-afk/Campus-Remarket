@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ApiError, logout, request } from './client.js';
 import { createEvent } from './events.js';
-import { ownsProduct, productInput } from './products.js';
+import { ownsProduct, productInput, uploadProductPhoto } from './products.js';
 import { deleteShopReview, refreshShopReviewSummary, saveShopReview } from './shops.js';
 import { submitReview } from './trades.js';
 
@@ -77,8 +77,21 @@ test('상품 수정에서 미편집 사진과 구입가를 잃지 않고 작성�
   assert.equal(input.wishprice, 900);
   assert.equal(input.name, '책');
   assert.equal(input.oprice, 1000);
+  assert.equal(input.freetimeBookingEnabled, true);
   assert.equal(Object.hasOwn(input, 'schoolId'), false);
   assert.equal(Object.hasOwn(input, 'sellerMemberId'), false);
+
+  const disabledInput = productInput(
+    { name: '책', category: '전공서적', oprice: '1000', location: '', detail: '', freetimeBookingEnabled: false },
+    { freetimeBookingEnabled: true },
+  );
+  assert.equal(disabledInput.freetimeBookingEnabled, false);
+
+  const preservedDisabled = productInput(
+    { name: '책', category: '전공서적', oprice: '1000', location: '', detail: '' },
+    { freetimeBookingEnabled: false },
+  );
+  assert.equal(preservedDisabled.freetimeBookingEnabled, false);
 });
 
 test('본인 학생 상품에만 편집 버튼을 표시한다', () => {
@@ -171,6 +184,58 @@ test('가게 리뷰 저장·삭제·AI 요약 새로고침은 CSRF 토큰과 정
     content: '양이 정말 푸짐해요!',
   });
   assert.equal(mutations[0].options.headers.get('X-Account-CSRF'), 'shop-review-csrf');
+});
+
+test('상품 사진 업로드는 FormData(photo)와 CSRF 토큰을 전송하고 JSON Content-Type을 강제하지 않는다', async (context) => {
+  const calls = [];
+  context.mock.method(globalThis, 'fetch', async (path, options = {}) => {
+    calls.push({ path, options });
+    if (path.endsWith('/csrf')) {
+      return Response.json({ headerName: 'X-Account-CSRF', token: 'photo-csrf' });
+    }
+    return Response.json({ name: 'sample.png', url: '/api/products/photo/sample.png' }, { status: 201 });
+  });
+
+  const blob = new Blob(['fake-png'], { type: 'image/png' });
+  const result = await uploadProductPhoto(blob);
+
+  assert.equal(result.url, '/api/products/photo/sample.png');
+  const upload = calls.find((c) => c.path === '/api/products/photos');
+  assert.ok(upload);
+  assert.equal(upload.options.method, 'POST');
+  assert.ok(upload.options.body instanceof FormData);
+  assert.ok(upload.options.body.get('photo'));
+  assert.equal(upload.options.headers.get('Content-Type'), null);
+  assert.equal(upload.options.headers.get('X-Account-CSRF'), 'photo-csrf');
+});
+
+test('공강 시간표 저장과 상품별 공강 매칭 API는 CSRF와 올바른 경로·페이로드를 사용한다', async (context) => {
+  const { getMatchingProductIds, getProductFreeTimeMatch, saveMyFreeTime } = await import('./freetime.js');
+  const calls = [];
+  context.mock.method(globalThis, 'fetch', async (path, options = {}) => {
+    calls.push({ path, options });
+    if (path.endsWith('/csrf')) {
+      return Response.json({ headerName: 'X-Account-CSRF', token: 'freetime-csrf' });
+    }
+    if (path === '/api/freetime/me') {
+      return Response.json({ slots: [{ dayOfWeek: 2, hourSlot: 13 }], windows: [] });
+    }
+    if (path === '/api/freetime/matches/products') {
+      return Response.json({ mySlotCount: 1, matchingSaleIds: [101, 102] });
+    }
+    return Response.json({ saleId: 101, mySlotCount: 1, sellerSlotCount: 2, sellerWindows: [], overlaps: [] });
+  });
+
+  await saveMyFreeTime([{ dayOfWeek: 2, hourSlot: 13 }]);
+  const listMatch = await getMatchingProductIds();
+  const detailMatch = await getProductFreeTimeMatch(101);
+
+  const putCall = calls.find((c) => c.path === '/api/freetime/me' && c.options.method === 'PUT');
+  assert.ok(putCall);
+  assert.equal(putCall.options.headers.get('X-Account-CSRF'), 'freetime-csrf');
+  assert.deepEqual(JSON.parse(putCall.options.body), { slots: [{ dayOfWeek: 2, hourSlot: 13 }] });
+  assert.deepEqual(listMatch.matchingSaleIds, [101, 102]);
+  assert.equal(detailMatch.saleId, 101);
 });
 
 

@@ -7,13 +7,20 @@ import com.campus.remarket.market.dao.SalesDao;
 import com.campus.remarket.member.dao.StudentDao;
 import com.campus.remarket.market.dto.SalesDto;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.web.server.ResponseStatusException;
 
 import java.time.LocalDateTime;
+import java.util.Collection;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 
 /**
  * 판매글의 등록·수정·삭제, 할인과 끌어올리기를 처리한다. 학교 공개 범위와 거래 진행 상태를 검사한 뒤 MyBatis 저장소를 호출한다.
@@ -22,16 +29,25 @@ import java.util.List;
  */
 @Service
 public class SalesService {
+    private static final Logger log = LoggerFactory.getLogger(SalesService.class);
+
     private final SalesDao dao;
     private final CampusScope scope;
     private final StudentDao students;
     private final EngagementDao engagement;
+    private final ProductPhotos photos;
 
-    public SalesService(SalesDao dao, StudentDao students, CampusScope scope, EngagementDao engagement) {
+    public SalesService(
+            SalesDao dao,
+            StudentDao students,
+            CampusScope scope,
+            EngagementDao engagement,
+            ProductPhotos photos) {
         this.dao = dao;
         this.students = students;
         this.scope = scope;
         this.engagement = engagement;
+        this.photos = photos;
     }
 
     /**
@@ -78,6 +94,8 @@ public class SalesService {
         dto.setPhoto3(validatePhotoUrl(dto.getPhoto3()));
         if (dto.getLocation() == null || dto.getLocation().isBlank())
             dto.setLocation(scope.school().getName());
+        if (dto.getFreetimeBookingEnabled() == null)
+            dto.setFreetimeBookingEnabled(Boolean.TRUE);
         dto.setIcon("book");
     }
 
@@ -137,19 +155,78 @@ public class SalesService {
         if (priceChanged && (!onSale || discountActive)) {
             throw new IllegalStateException("예약·완료 또는 할인 중인 글의 가격은 변경할 수 없습니다.");
         }
+        Set<String> removedPhotos = collectPhotos(existing);
+        removedPhotos.removeAll(collectPhotos(dto));
         dao.update(dto);
+        schedulePhotoCleanup(removedPhotos);
     }
 
     /**
-     * 거래 기록이 없는 상품만 삭제한다. 예약·후기의 참조를 끊지 않도록 기록이 있으면 거부한다.
+     * 진행 중인 예약이나 완료된 거래·후기가 없는 상품만 삭제한다.
+     * 취소된(CANCELED) 예약 이력만 남은 판매글은 관련 알림·예약 멱등키·취소 주문을 FK 순서대로 정리한 뒤 삭제한다.
      */
     @Transactional
     public void delete(Long id) {
         dao.lockSale(id);
-        selectOne(id);
-        if (dao.orderCount(id) > 0) throw new IllegalStateException("거래 기록이 있는 글은 삭제할 수 없습니다.");
+        var existing = selectOne(id);
+        if (dao.countReservedOrders(id) > 0 || "예약중".equals(existing.getStatus())) {
+            throw new IllegalStateException("진행 중인 거래 예약이 있어요. 먼저 예약을 취소한 뒤 삭제해 주세요.");
+        }
+        if (dao.countCompletedOrReviewedOrders(id) > 0 || "거래완료".equals(existing.getStatus())) {
+            throw new IllegalStateException("거래 완료된 판매글은 거래·매너 후기 기록 보존을 위해 삭제할 수 없어요.");
+        }
+        Set<String> removedPhotos = collectPhotos(existing);
+        dao.deleteNotificationDeliveriesBySale(id);
+        dao.deleteSellerNotificationsBySale(id);
+        dao.deleteReservationRequestsBySale(id);
+        dao.deleteCanceledOrdersBySale(id);
         engagement.deleteTarget("SALE", id);
         dao.delete(id);
+        schedulePhotoCleanup(removedPhotos);
+    }
+
+    private Set<String> collectPhotos(SalesDto dto) {
+        Set<String> urls = new LinkedHashSet<>();
+        addIfManaged(urls, dto.getPhoto1());
+        addIfManaged(urls, dto.getPhoto2());
+        addIfManaged(urls, dto.getPhoto3());
+        return urls;
+    }
+
+    private void addIfManaged(Set<String> urls, String url) {
+        if (photos.extractManagedName(url) != null) {
+            urls.add(url);
+        }
+    }
+
+    private void schedulePhotoCleanup(Collection<String> removedUrls) {
+        if (removedUrls == null || removedUrls.isEmpty()) {
+            return;
+        }
+        Set<String> candidates = new LinkedHashSet<>(removedUrls);
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(
+                    new TransactionSynchronization() {
+                        @Override
+                        public void afterCommit() {
+                            deleteUnreferencedPhotos(candidates);
+                        }
+                    });
+        } else {
+            deleteUnreferencedPhotos(candidates);
+        }
+    }
+
+    private void deleteUnreferencedPhotos(Set<String> candidates) {
+        for (String url : candidates) {
+            try {
+                if (dao.countPhotoReferences(url) == 0) {
+                    photos.deleteByUrl(url);
+                }
+            } catch (RuntimeException e) {
+                log.warn("판매글 사진 파일 정리 중 오류 (url={})", url, e);
+            }
+        }
     }
 
     /**
